@@ -17,6 +17,7 @@ const (
 	TypePhaseChanged       Type = "phase.changed"
 	TypeTaskClaimed        Type = "task.claimed"
 	TypeTaskClosed         Type = "task.closed"
+	TypeHeartbeat          Type = "heartbeat"
 )
 
 var knownTypes = map[Type]bool{
@@ -27,6 +28,7 @@ var knownTypes = map[Type]bool{
 	TypePhaseChanged:       true,
 	TypeTaskClaimed:        true,
 	TypeTaskClosed:         true,
+	TypeHeartbeat:          true,
 }
 
 // Event is the top-level envelope for all Ralph Loop events.

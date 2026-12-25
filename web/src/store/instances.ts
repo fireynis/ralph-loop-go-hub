@@ -8,6 +8,7 @@ interface InstanceStore {
   recentEvents: RalphEvent[];
   setInstances: (instances: InstanceState[]) => void;
   handleEvent: (event: RalphEvent) => void;
+  markStale: (instanceId: string) => void;
 }
 
 export const useInstanceStore = create<InstanceStore>((set) => ({
@@ -55,6 +56,16 @@ export const useInstanceStore = create<InstanceStore>((set) => ({
       });
 
       return { instances, recentEvents };
+    });
+  },
+
+  markStale: (instanceId: string) => {
+    set((state) => {
+      const existing = state.instances.get(instanceId);
+      if (!existing) return state;
+      const instances = new Map(state.instances);
+      instances.set(instanceId, { ...existing, status: 'stale' });
+      return { instances };
     });
   },
 }));

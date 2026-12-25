@@ -220,6 +220,7 @@ func TestValidate_AllKnownTypes(t *testing.T) {
 		TypePhaseChanged,
 		TypeTaskClaimed,
 		TypeTaskClosed,
+		TypeHeartbeat,
 	}
 
 	for _, typ := range types {

@@ -95,6 +95,19 @@ func (s *SQLiteStore) migrate() error {
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, timestamp)`); err != nil {
 		return err
 	}
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS instance_commands (
+			id TEXT PRIMARY KEY,
+			instance_id TEXT NOT NULL,
+			command TEXT NOT NULL,
+			payload_json TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			created_at DATETIME NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_commands_instance_status ON instance_commands(instance_id, status, created_at);
+	`); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -636,4 +649,163 @@ func (s *SQLiteStore) EndSession(ctx context.Context, sessionID string, reason s
 
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
+}
+
+func (s *SQLiteStore) GetAllInstances(ctx context.Context, limit int) ([]InstanceState, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT instance_id, repo, epic, tracker, scope, status, last_event, context_json
+		 FROM instance_state ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END, last_event DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var instances []InstanceState
+	for rows.Next() {
+		var inst InstanceState
+		var ctxJSON, lastEvent string
+		if err := rows.Scan(&inst.InstanceID, &inst.Repo, &inst.Epic, &inst.Tracker, &inst.Scope, &inst.Status, &lastEvent, &ctxJSON); err != nil {
+			return nil, err
+		}
+		if inst.Scope == "" {
+			inst.Scope = inst.Epic
+		}
+		inst.LastEvent, err = time.Parse(time.RFC3339Nano, lastEvent)
+		if err != nil {
+			return nil, fmt.Errorf("parse last_event time: %w", err)
+		}
+		var evtCtx events.Context
+		if err := json.Unmarshal([]byte(ctxJSON), &evtCtx); err != nil {
+			return nil, fmt.Errorf("unmarshal context: %w", err)
+		}
+		inst.Context = &evtCtx
+		instances = append(instances, inst)
+	}
+	return instances, rows.Err()
+}
+
+func (s *SQLiteStore) MarkStaleInstances(ctx context.Context, cutoff time.Time) ([]InstanceState, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	cutoffStr := cutoff.UTC().Format(time.RFC3339Nano)
+	rows, err := tx.QueryContext(ctx,
+		`SELECT instance_id, repo, epic, tracker, scope, last_event, context_json
+		 FROM instance_state WHERE status = 'running' AND last_event < ?`, cutoffStr)
+	if err != nil {
+		return nil, err
+	}
+	var stale []InstanceState
+	for rows.Next() {
+		var inst InstanceState
+		var lastEvent, ctxJSON string
+		if err := rows.Scan(&inst.InstanceID, &inst.Repo, &inst.Epic, &inst.Tracker, &inst.Scope, &lastEvent, &ctxJSON); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		inst.Status = "stale"
+		inst.LastEvent, _ = time.Parse(time.RFC3339Nano, lastEvent)
+		var evtCtx events.Context
+		if json.Unmarshal([]byte(ctxJSON), &evtCtx) == nil {
+			evtCtx.Status = "stale"
+			inst.Context = &evtCtx
+		}
+		stale = append(stale, inst)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(stale) == 0 {
+		return nil, tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE instance_state SET status = 'stale' WHERE status = 'running' AND last_event < ?`, cutoffStr); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return stale, nil
+}
+
+func (s *SQLiteStore) PruneEvents(ctx context.Context, olderThan time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE timestamp < ?`, olderThan.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *SQLiteStore) EnqueueCommand(ctx context.Context, instanceID, command string, payload map[string]any) (*Command, error) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	cmd := &Command{
+		ID:         uuid.NewString(),
+		InstanceID: instanceID,
+		Command:    command,
+		Payload:    payload,
+		Status:     "pending",
+		CreatedAt:  time.Now().UTC(),
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO instance_commands (id, instance_id, command, payload_json, status, created_at)
+		 VALUES (?, ?, ?, ?, 'pending', ?)`,
+		cmd.ID, cmd.InstanceID, cmd.Command, string(payloadBytes), cmd.CreatedAt.Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
+
+func (s *SQLiteStore) PopPendingCommands(ctx context.Context, instanceID string) ([]Command, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, instance_id, command, payload_json, status, created_at
+		 FROM instance_commands WHERE instance_id = ? AND status = 'pending' ORDER BY created_at ASC`, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	var cmds []Command
+	for rows.Next() {
+		var c Command
+		var payloadJSON, createdStr string
+		if err := rows.Scan(&c.ID, &c.InstanceID, &c.Command, &payloadJSON, &c.Status, &createdStr); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(payloadJSON), &c.Payload)
+		c.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		cmds = append(cmds, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(cmds) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE instance_commands SET status = 'delivered' WHERE instance_id = ? AND status = 'pending'`, instanceID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return cmds, nil
 }

@@ -275,3 +275,36 @@ func TestDispatch_SkipsNonMatchingHooks(t *testing.T) {
 		t.Errorf("expected 0 deliveries for non-matching event, got %d", got)
 	}
 }
+
+func TestFormatPayloadAndHMAC(t *testing.T) {
+	evt := makeEvent(events.TypeIterationCompleted, boolPtr(true))
+	evt.Data.Iteration = 2
+	evt.Data.TaskID = "ENG-9"
+
+	slackBody, slackCT, err := formatPayload("slack", evt)
+	if err != nil || slackCT != "application/json" || !bytes.Contains(slackBody, []byte(`"text"`)) {
+		t.Errorf("unexpected slack payload: ct=%s err=%v body=%s", slackCT, err, slackBody)
+	}
+	discordBody, _, err := formatPayload("discord", evt)
+	if err != nil || !bytes.Contains(discordBody, []byte(`"content"`)) || !bytes.Contains(discordBody, []byte(`"embeds"`)) {
+		t.Errorf("unexpected discord payload: err=%v body=%s", err, discordBody)
+	}
+	ntfyBody, ntfyCT, err := formatPayload("ntfy", evt)
+	if err != nil || !bytes.Contains([]byte(ntfyCT), []byte("text/plain")) || len(ntfyBody) == 0 {
+		t.Errorf("unexpected ntfy payload: ct=%s err=%v body=%s", ntfyCT, err, ntfyBody)
+	}
+
+	var gotSig string
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotSig = r.Header.Get("X-Ralph-Signature-256")
+			return makeResponse(http.StatusOK), nil
+		}),
+	}
+	hook := config.WebhookConfig{URL: "http://example.com/hook", Format: "slack", Secret: "my-secret"}
+	d := New([]config.WebhookConfig{hook}, WithHTTPClient(client), WithBaseBackoff(time.Millisecond))
+	d.deliver(hook, evt)
+	if len(gotSig) < 10 || gotSig[:7] != "sha256=" {
+		t.Errorf("expected sha256= signature header, got %q", gotSig)
+	}
+}

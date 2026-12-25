@@ -3,9 +3,11 @@
 
 server:
   port: 8080
+  stale_timeout: 5m # mark running instances stale after inactivity ("0" to disable)
 
 storage:
   driver: sqlite  # "sqlite" or "postgres"
+  retention_days: 0 # 0 = keep forever
   sqlite:
     path: ./ralph-hub.db # In Docker, use /data/ralph-hub.db with the hub-data volume
   postgres:
@@ -15,9 +17,13 @@ auth:
   api_keys:
     - name: my-agent
       key: changeme
+  # Optional key protecting mutating dashboard routes (end session, commands, webhook test)
+  dashboard_key: ""
 
 webhooks:
   - url: http://example.com/webhook
+    format: raw # "raw", "slack", "discord", or "ntfy"
+    # secret: optional-hmac-sha256-secret
     events:
       - session.started
       - session.ended
@@ -25,3 +31,7 @@ webhooks:
       - task.closed
     filter:
       passed_only: false
+
+cors:
+  allowed_origins:
+    - http://localhost:3000

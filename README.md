@@ -193,7 +193,12 @@ curl -X POST http://localhost:8080/api/v1/events \
 | `GET` | `/api/v1/instances/{id}/history` | Iteration history for an instance. Query: `?limit=50` |
 | `GET` | `/api/v1/sessions` | List sessions, paginated. Query: `?limit=50&offset=0` |
 | `GET` | `/api/v1/sessions/{id}` | Session detail with full event timeline. Returns `404` if not found. |
-| `GET` | `/api/v1/stats` | Aggregate statistics across all projects |
+| `POST` | `/api/v1/sessions/{id}/end` | Optional dashboard key | Manually close a session (broadcasts WS + webhooks) |
+| `GET` | `/api/v1/instances/{id}/commands` | Agent Bearer token | Poll and pop pending control commands |
+| `POST` | `/api/v1/instances/{id}/commands` | Optional dashboard key | Enqueue `pause`/`resume`/`stop`/`skip`/`steer` command |
+| `GET` | `/api/v1/settings` | None | Redacted webhook, storage, stale timeout, and auth settings |
+| `POST` | `/api/v1/webhooks/test` | Optional dashboard key | Send a synthetic test delivery to configured webhooks |
+| `GET` | `/api/v1/stats` | None | Aggregate statistics across all projects |
 
 ### WebSocket
 
@@ -247,8 +252,9 @@ Every event emitted by Ralph Loop follows this structure:
 | `iteration.started` | New iteration begins | `iteration`, `phase` |
 | `iteration.completed` | Iteration finishes | `duration_ms`, `task_id`, `passed`, `notes`, `review_cycles`, `final_verdict` |
 | `phase.changed` | Pipeline phase transition | `from`, `to` |
-| `task.claimed` | Ralph picks up a task from the tracker | `task_id`, `priority`, `description` |
-| `task.closed` | Task completed and committed | `task_id`, `commit_hash` |
+| `task.claimed` | Ralph picks up a task from the tracker | `task_id`, `task_title`, `task_url`, `branch_name`, `priority`, `description` |
+| `task.closed` | Task completed and approved | `task_id`, `task_title`, `task_url`, `branch_name`, `commit_hash` |
+| `heartbeat` | Periodic keepalive during long phases | `iteration` |
 
 ### Context Envelope
 

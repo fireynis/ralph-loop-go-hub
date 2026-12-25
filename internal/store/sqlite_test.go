@@ -521,3 +521,51 @@ func TestSQLite_EndSession_DoesNotClobberNewerSession(t *testing.T) {
 		t.Fatalf("expected sess_new to remain active, got %+v", active)
 	}
 }
+
+func TestSQLite_StaleRetentionAndCommands(t *testing.T) {
+	s := newTestSQLite(t)
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-10 * time.Minute)
+	recent := time.Now().UTC()
+
+	s.SaveEvent(ctx, events.Event{
+		EventID: "evt_old", Type: events.TypeSessionStarted, Timestamp: old,
+		InstanceID: "stale-inst", Repo: "repo", Tracker: "linear", Scope: "ENG",
+		Context: &events.Context{SessionID: "sess_stale", Status: "running"},
+	})
+	s.SaveEvent(ctx, events.Event{
+		EventID: "evt_recent", Type: events.TypeSessionStarted, Timestamp: recent,
+		InstanceID: "live-inst", Repo: "repo", Tracker: "local",
+		Context: &events.Context{SessionID: "sess_live", Status: "running"},
+	})
+
+	stale, err := s.MarkStaleInstances(ctx, time.Now().UTC().Add(-5*time.Minute))
+	if err != nil {
+		t.Fatalf("MarkStaleInstances: %v", err)
+	}
+	if len(stale) != 1 || stale[0].InstanceID != "stale-inst" {
+		t.Fatalf("expected stale-inst marked stale, got %+v", stale)
+	}
+
+	all, err := s.GetAllInstances(ctx, 10)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("GetAllInstances: err=%v len=%d", err, len(all))
+	}
+
+	pruned, err := s.PruneEvents(ctx, time.Now().UTC().Add(-time.Minute))
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneEvents: pruned=%d err=%v, want 1", pruned, err)
+	}
+
+	if _, err := s.EnqueueCommand(ctx, "live-inst", "pause", map[string]any{"note": "hold"}); err != nil {
+		t.Fatalf("EnqueueCommand: %v", err)
+	}
+	cmds, err := s.PopPendingCommands(ctx, "live-inst")
+	if err != nil || len(cmds) != 1 || cmds[0].Command != "pause" {
+		t.Fatalf("PopPendingCommands: cmds=%+v err=%v", cmds, err)
+	}
+	again, err := s.PopPendingCommands(ctx, "live-inst")
+	if err != nil || len(again) != 0 {
+		t.Fatalf("expected delivered commands not returned again, got %+v err=%v", again, err)
+	}
+}

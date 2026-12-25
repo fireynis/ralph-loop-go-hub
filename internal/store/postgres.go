@@ -77,6 +77,16 @@ func (s *PostgresStore) migrate() error {
 		);
 		ALTER TABLE instance_state ADD COLUMN IF NOT EXISTS tracker TEXT DEFAULT '';
 		ALTER TABLE instance_state ADD COLUMN IF NOT EXISTS scope TEXT DEFAULT '';
+
+		CREATE TABLE IF NOT EXISTS instance_commands (
+			id TEXT PRIMARY KEY,
+			instance_id TEXT NOT NULL,
+			command TEXT NOT NULL,
+			payload_json JSONB NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			created_at TIMESTAMPTZ NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_commands_instance_status ON instance_commands(instance_id, status, created_at);
 	`)
 	return err
 }
@@ -570,4 +580,123 @@ func (s *PostgresStore) EndSession(ctx context.Context, sessionID string, reason
 
 func (s *PostgresStore) Close() error {
 	return s.db.Close()
+}
+
+func (s *PostgresStore) GetAllInstances(ctx context.Context, limit int) ([]InstanceState, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT instance_id, repo, epic, tracker, scope, status, last_event, context_json
+		 FROM instance_state ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END, last_event DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var instances []InstanceState
+	for rows.Next() {
+		var inst InstanceState
+		var ctxJSON string
+		if err := rows.Scan(&inst.InstanceID, &inst.Repo, &inst.Epic, &inst.Tracker, &inst.Scope, &inst.Status, &inst.LastEvent, &ctxJSON); err != nil {
+			return nil, err
+		}
+		if inst.Scope == "" {
+			inst.Scope = inst.Epic
+		}
+		var evtCtx events.Context
+		if err := json.Unmarshal([]byte(ctxJSON), &evtCtx); err != nil {
+			return nil, fmt.Errorf("unmarshal context: %w", err)
+		}
+		inst.Context = &evtCtx
+		instances = append(instances, inst)
+	}
+	return instances, rows.Err()
+}
+
+func (s *PostgresStore) MarkStaleInstances(ctx context.Context, cutoff time.Time) ([]InstanceState, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`UPDATE instance_state SET status = 'stale'
+		 WHERE status = 'running' AND last_event < $1
+		 RETURNING instance_id, repo, epic, tracker, scope, last_event, context_json`, cutoff.UTC())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var stale []InstanceState
+	for rows.Next() {
+		var inst InstanceState
+		var ctxJSON string
+		if err := rows.Scan(&inst.InstanceID, &inst.Repo, &inst.Epic, &inst.Tracker, &inst.Scope, &inst.LastEvent, &ctxJSON); err != nil {
+			return nil, err
+		}
+		inst.Status = "stale"
+		var evtCtx events.Context
+		if json.Unmarshal([]byte(ctxJSON), &evtCtx) == nil {
+			evtCtx.Status = "stale"
+			inst.Context = &evtCtx
+		}
+		stale = append(stale, inst)
+	}
+	return stale, rows.Err()
+}
+
+func (s *PostgresStore) PruneEvents(ctx context.Context, olderThan time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE timestamp < $1`, olderThan.UTC())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *PostgresStore) EnqueueCommand(ctx context.Context, instanceID, command string, payload map[string]any) (*Command, error) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	cmd := &Command{
+		ID:         uuid.NewString(),
+		InstanceID: instanceID,
+		Command:    command,
+		Payload:    payload,
+		Status:     "pending",
+		CreatedAt:  time.Now().UTC(),
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO instance_commands (id, instance_id, command, payload_json, status, created_at)
+		 VALUES ($1, $2, $3, $4, 'pending', $5)`,
+		cmd.ID, cmd.InstanceID, cmd.Command, string(payloadBytes), cmd.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
+
+func (s *PostgresStore) PopPendingCommands(ctx context.Context, instanceID string) ([]Command, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`UPDATE instance_commands SET status = 'delivered'
+		 WHERE id IN (
+			SELECT id FROM instance_commands WHERE instance_id = $1 AND status = 'pending' ORDER BY created_at ASC
+		 )
+		 RETURNING id, instance_id, command, payload_json, status, created_at`, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var cmds []Command
+	for rows.Next() {
+		var c Command
+		var payloadJSON string
+		if err := rows.Scan(&c.ID, &c.InstanceID, &c.Command, &payloadJSON, &c.Status, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(payloadJSON), &c.Payload)
+		cmds = append(cmds, c)
+	}
+	return cmds, rows.Err()
 }

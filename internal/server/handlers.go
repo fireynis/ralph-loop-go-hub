@@ -54,19 +54,24 @@ func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, evt)
 }
 
-// handleGetInstances returns all currently active instances.
+// handleGetInstances returns active instances, or all (including stale/ended) when ?include_inactive=true.
 func (s *Server) handleGetInstances(w http.ResponseWriter, r *http.Request) {
-	instances, err := s.store.GetActiveInstances(r.Context())
+	var (
+		instances []store.InstanceState
+		err       error
+	)
+	if r.URL.Query().Get("include_inactive") == "true" {
+		instances, err = s.store.GetAllInstances(r.Context(), 100)
+	} else {
+		instances, err = s.store.GetActiveInstances(r.Context())
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to get instances")
 		return
 	}
-
-	// Return empty array instead of null.
 	if instances == nil {
 		instances = []store.InstanceState{}
 	}
-
 	writeJSON(w, http.StatusOK, instances)
 }
 
@@ -217,4 +222,135 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, detail)
+}
+
+var validCommands = map[string]bool{
+	"pause":  true,
+	"resume": true,
+	"stop":   true,
+	"skip":   true,
+	"steer":  true,
+}
+
+func (s *Server) handleEnqueueCommand(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "instance id is required")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var body struct {
+		Command string         `json:"command"`
+		Payload map[string]any `json:"payload"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	if !validCommands[body.Command] {
+		writeError(w, http.StatusBadRequest, "invalid command (valid: pause, resume, stop, skip, steer)")
+		return
+	}
+	cmd, err := s.store.EnqueueCommand(r.Context(), id, body.Command, body.Payload)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to enqueue command")
+		return
+	}
+	if msg, err := json.Marshal(map[string]any{
+		"type":        "command.queued",
+		"instance_id": id,
+		"command":     cmd,
+	}); err == nil {
+		s.hub.Broadcast(msg)
+	}
+	writeJSON(w, http.StatusCreated, cmd)
+}
+
+func (s *Server) handlePopCommands(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "instance id is required")
+		return
+	}
+	cmds, err := s.store.PopPendingCommands(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to fetch commands")
+		return
+	}
+	if cmds == nil {
+		cmds = []store.Command{}
+	}
+	writeJSON(w, http.StatusOK, cmds)
+}
+
+func maskWebhookURL(raw string) string {
+	if len(raw) <= 32 {
+		return raw
+	}
+	return raw[:28] + "..."
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	type redactedHook struct {
+		Index      int      `json:"index"`
+		URL        string   `json:"url"`
+		Format     string   `json:"format"`
+		HasSecret  bool     `json:"has_secret"`
+		Events     []string `json:"events"`
+		PassedOnly bool     `json:"passed_only"`
+	}
+	hooks := make([]redactedHook, 0, len(s.config.Webhooks))
+	for i, h := range s.config.Webhooks {
+		fmtName := h.Format
+		if fmtName == "" {
+			fmtName = "raw"
+		}
+		evts := h.Events
+		if evts == nil {
+			evts = []string{}
+		}
+		hooks = append(hooks, redactedHook{
+			Index:      i,
+			URL:        maskWebhookURL(h.URL),
+			Format:     fmtName,
+			HasSecret:  h.Secret != "",
+			Events:     evts,
+			PassedOnly: h.Filter.PassedOnly,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"storage_driver":         s.config.Storage.Driver,
+		"retention_days":         s.config.Storage.RetentionDays,
+		"stale_timeout":          s.config.Server.ParsedStaleTimeout().String(),
+		"api_auth_enabled":       len(s.config.Auth.APIKeys) > 0,
+		"dashboard_auth_enabled": s.config.Auth.DashboardKey != "",
+		"webhooks":               hooks,
+	})
+}
+
+func (s *Server) handleTestWebhooks(w http.ResponseWriter, r *http.Request) {
+	type testResult struct {
+		Index int    `json:"index"`
+		URL   string `json:"url"`
+		OK    bool   `json:"ok"`
+		Error string `json:"error,omitempty"`
+	}
+	var body struct {
+		Index *int `json:"index"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	results := []testResult{}
+	for i, h := range s.config.Webhooks {
+		if body.Index != nil && *body.Index != i {
+			continue
+		}
+		err := s.dispatcher.TestDeliver(r.Context(), h)
+		tr := testResult{Index: i, URL: maskWebhookURL(h.URL), OK: err == nil}
+		if err != nil {
+			tr.Error = err.Error()
+		}
+		results = append(results, tr)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }

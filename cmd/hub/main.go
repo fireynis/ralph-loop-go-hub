@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -64,6 +65,61 @@ func main() {
 	// Graceful shutdown: listen for SIGINT / SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Background stale-instance reaper.
+	if staleTimeout := cfg.Server.ParsedStaleTimeout(); staleTimeout > 0 {
+		go func() {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					stale, err := st.MarkStaleInstances(ctx, time.Now().UTC().Add(-staleTimeout))
+					if err != nil {
+						log.Printf("stale reaper: %v", err)
+						continue
+					}
+					for _, inst := range stale {
+						if data, err := json.Marshal(map[string]any{
+							"type":        "instance.stale",
+							"instance_id": inst.InstanceID,
+							"status":      "stale",
+							"timestamp":   time.Now().UTC(),
+						}); err == nil {
+							hub.Broadcast(data)
+						}
+					}
+				}
+			}
+		}()
+	}
+
+	// Background retention pruner.
+	if cfg.Storage.RetentionDays > 0 {
+		go func() {
+			prune := func() {
+				cutoff := time.Now().UTC().AddDate(0, 0, -cfg.Storage.RetentionDays)
+				if n, err := st.PruneEvents(ctx, cutoff); err != nil {
+					log.Printf("retention pruner: %v", err)
+				} else if n > 0 {
+					log.Printf("retention pruner: removed %d events older than %d days", n, cfg.Storage.RetentionDays)
+				}
+			}
+			prune()
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					prune()
+				}
+			}
+		}()
+	}
 
 	go func() {
 		log.Printf("ralph-hub starting on %s", addr)

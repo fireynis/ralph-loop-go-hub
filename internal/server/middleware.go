@@ -67,3 +67,26 @@ func authMiddleware(keys []config.APIKey, next http.Handler) http.Handler {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 	})
 }
+
+// dashboardAuthMiddleware protects mutating dashboard routes when dashboardKey is non-empty.
+// Accepts either "Authorization: Bearer <key>" or "X-Dashboard-Key: <key>".
+func dashboardAuthMiddleware(dashboardKey string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if dashboardKey == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		token := r.Header.Get("X-Dashboard-Key")
+		if token == "" {
+			auth := r.Header.Get("Authorization")
+			if strings.HasPrefix(auth, "Bearer ") {
+				token = strings.TrimPrefix(auth, "Bearer ")
+			}
+		}
+		if token != "" && subtle.ConstantTimeCompare([]byte(dashboardKey), []byte(token)) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+	})
+}

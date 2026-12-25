@@ -1,24 +1,36 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useInstanceStore } from '@/store/instances';
 import type { RalphEvent, InstanceState } from '@/lib/types';
 
-export function useWebSocket(url: string) {
+export type ConnectionState = 'connected' | 'reconnecting' | 'offline';
+
+export function useWebSocket(url: string): ConnectionState {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const backoffRef = useRef(1000);
   const unmountedRef = useRef(false);
+  const [connState, setConnState] = useState<ConnectionState>('offline');
 
   useEffect(() => {
+    if (!url) return;
     unmountedRef.current = false;
 
-    function deriveRestUrl(wsUrl: string): string {
-      const parsed = new URL(wsUrl);
-      parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
-      parsed.pathname = '/api/v1/instances';
-      return parsed.toString();
-    }
+    const fetchInitial = async () => {
+      try {
+        const res = await fetch('/api/v1/instances?include_inactive=true');
+        if (res.ok) {
+          const instances: InstanceState[] = await res.json();
+          useInstanceStore.getState().setInstances(instances);
+        }
+      } catch {
+        // Keep trying on WS open / reconnect
+      }
+    };
+
+    // Always fetch initial state independently of WebSocket connectivity.
+    fetchInitial();
 
     function connect() {
       if (unmountedRef.current) return;
@@ -28,24 +40,21 @@ export function useWebSocket(url: string) {
 
       ws.onopen = async () => {
         backoffRef.current = 1000;
-
-        // Fetch current instance state from the REST API
-        try {
-          const restUrl = deriveRestUrl(url);
-          const res = await fetch(restUrl);
-          if (res.ok) {
-            const instances: InstanceState[] = await res.json();
-            useInstanceStore.getState().setInstances(instances);
-          }
-        } catch {
-          // Silently ignore fetch errors; events will populate state
-        }
+        setConnState('connected');
+        await fetchInitial();
       };
 
       ws.onmessage = (msg) => {
         try {
-          const event: RalphEvent = JSON.parse(msg.data);
-          useInstanceStore.getState().handleEvent(event);
+          const payload = JSON.parse(msg.data);
+          if (payload.type === 'instance.stale' && payload.instance_id) {
+            useInstanceStore.getState().markStale(payload.instance_id);
+            return;
+          }
+          if (payload.type === 'command.queued') {
+            return;
+          }
+          useInstanceStore.getState().handleEvent(payload as RalphEvent);
         } catch {
           // Ignore malformed messages
         }
@@ -53,21 +62,19 @@ export function useWebSocket(url: string) {
 
       ws.onclose = () => {
         if (unmountedRef.current) return;
+        setConnState('reconnecting');
         scheduleReconnect();
       };
 
       ws.onerror = () => {
-        // onclose will fire after onerror, which triggers reconnect
         ws.close();
       };
     }
 
     function scheduleReconnect() {
       if (unmountedRef.current) return;
-
       const delay = backoffRef.current;
       backoffRef.current = Math.min(delay * 2, 30000);
-
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null;
         connect();
@@ -78,16 +85,16 @@ export function useWebSocket(url: string) {
 
     return () => {
       unmountedRef.current = true;
-
       if (reconnectTimerRef.current !== null) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
       }
-
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
     };
   }, [url]);
+
+  return connState;
 }

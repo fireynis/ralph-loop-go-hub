@@ -77,19 +77,29 @@ func (s *Server) Handler() http.Handler {
 		w.Write([]byte("ok"))
 	})
 
-	// Event ingestion (auth required).
+	// Event ingestion & agent command polling (agent API key auth).
 	mux.Handle("POST /api/v1/events",
 		authMiddleware(s.config.Auth.APIKeys, http.HandlerFunc(s.handlePostEvent)))
+	mux.Handle("GET /api/v1/instances/{id}/commands",
+		authMiddleware(s.config.Auth.APIKeys, http.HandlerFunc(s.handlePopCommands)))
 
-	// Read-only endpoints (no auth, for dashboard queries).
+	// Read endpoints (dashboard queries).
 	mux.HandleFunc("GET /api/v1/instances", s.handleGetInstances)
 	mux.HandleFunc("GET /api/v1/instances/{id}/history", s.handleGetInstanceHistory)
 	mux.HandleFunc("GET /api/v1/sessions", s.handleGetSessions)
 	mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSessionDetail)
-	mux.HandleFunc("POST /api/v1/sessions/{id}/end", s.handleEndSession)
 	mux.HandleFunc("GET /api/v1/stats", s.handleGetStats)
+	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 
-	// WebSocket endpoint (no auth).
+	// Mutating dashboard endpoints (optional dashboard_key auth).
+	mux.Handle("POST /api/v1/sessions/{id}/end",
+		dashboardAuthMiddleware(s.config.Auth.DashboardKey, http.HandlerFunc(s.handleEndSession)))
+	mux.Handle("POST /api/v1/instances/{id}/commands",
+		dashboardAuthMiddleware(s.config.Auth.DashboardKey, http.HandlerFunc(s.handleEnqueueCommand)))
+	mux.Handle("POST /api/v1/webhooks/test",
+		dashboardAuthMiddleware(s.config.Auth.DashboardKey, http.HandlerFunc(s.handleTestWebhooks)))
+
+	// WebSocket endpoint.
 	mux.HandleFunc("GET /api/v1/ws", s.handleWS)
 
 	if s.frontendFS != nil {

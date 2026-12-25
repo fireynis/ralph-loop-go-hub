@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	ErrSessionNotFound    = errors.New("session not found")
+	ErrSessionNotFound     = errors.New("session not found")
 	ErrSessionAlreadyEnded = errors.New("session already ended")
 )
 
@@ -79,14 +79,29 @@ type AggregateStats struct {
 	TotalIterations  int     `json:"total_iterations"`
 }
 
+// Command represents a control command queued for a running Ralph instance.
+type Command struct {
+	ID         string         `json:"id"`
+	InstanceID string         `json:"instance_id"`
+	Command    string         `json:"command"`
+	Payload    map[string]any `json:"payload,omitempty"`
+	Status     string         `json:"status"`
+	CreatedAt  time.Time      `json:"created_at"`
+}
+
 // Store defines the persistence interface for Ralph Hub.
 type Store interface {
 	SaveEvent(ctx context.Context, event events.Event) error
 	GetActiveInstances(ctx context.Context) ([]InstanceState, error)
+	GetAllInstances(ctx context.Context, limit int) ([]InstanceState, error)
+	MarkStaleInstances(ctx context.Context, cutoff time.Time) ([]InstanceState, error)
 	GetInstanceHistory(ctx context.Context, instanceID string, limit int) ([]IterationRecord, error)
 	GetSessions(ctx context.Context, filter SessionFilter) ([]Session, error)
 	GetSessionDetail(ctx context.Context, sessionID string) (*SessionDetail, error)
 	GetAggregateStats(ctx context.Context) (*AggregateStats, error)
 	EndSession(ctx context.Context, sessionID string, reason string) (*events.Event, error)
+	PruneEvents(ctx context.Context, olderThan time.Time) (int64, error)
+	EnqueueCommand(ctx context.Context, instanceID, command string, payload map[string]any) (*Command, error)
+	PopPendingCommands(ctx context.Context, instanceID string) ([]Command, error)
 	Close() error
 }

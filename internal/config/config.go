@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"os"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -16,13 +17,30 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Port int `yaml:"port"`
+	Port         int    `yaml:"port"`
+	StaleTimeout string `yaml:"stale_timeout"` // e.g. "5m", "0" to disable
+}
+
+// ParsedStaleTimeout returns the configured stale timeout duration, or 0 if disabled.
+func (s ServerConfig) ParsedStaleTimeout() time.Duration {
+	if s.StaleTimeout == "" {
+		return 5 * time.Minute
+	}
+	if s.StaleTimeout == "0" || s.StaleTimeout == "off" {
+		return 0
+	}
+	d, err := time.ParseDuration(s.StaleTimeout)
+	if err != nil || d < 0 {
+		return 5 * time.Minute
+	}
+	return d
 }
 
 type StorageConfig struct {
-	Driver   string         `yaml:"driver"`
-	SQLite   SQLiteConfig   `yaml:"sqlite"`
-	Postgres PostgresConfig `yaml:"postgres"`
+	Driver        string         `yaml:"driver"`
+	RetentionDays int            `yaml:"retention_days"` // 0 = keep forever
+	SQLite        SQLiteConfig   `yaml:"sqlite"`
+	Postgres      PostgresConfig `yaml:"postgres"`
 }
 
 type SQLiteConfig struct {
@@ -34,7 +52,8 @@ type PostgresConfig struct {
 }
 
 type AuthConfig struct {
-	APIKeys []APIKey `yaml:"api_keys"`
+	APIKeys      []APIKey `yaml:"api_keys"`
+	DashboardKey string   `yaml:"dashboard_key"`
 }
 
 type APIKey struct {
@@ -48,6 +67,8 @@ type CORSConfig struct {
 
 type WebhookConfig struct {
 	URL    string   `yaml:"url"`
+	Format string   `yaml:"format"` // "raw" (default), "slack", "discord", "ntfy"
+	Secret string   `yaml:"secret"` // optional HMAC-SHA256 signing secret
 	Events []string `yaml:"events"`
 	Filter struct {
 		PassedOnly bool `yaml:"passed_only"`
@@ -57,7 +78,8 @@ type WebhookConfig struct {
 func defaults() Config {
 	return Config{
 		Server: ServerConfig{
-			Port: 8080,
+			Port:         8080,
+			StaleTimeout: "5m",
 		},
 		Storage: StorageConfig{
 			Driver: "sqlite",

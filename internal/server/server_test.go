@@ -253,3 +253,55 @@ func TestEndSession_AlreadyEnded(t *testing.T) {
 		t.Errorf("expected 409, got %d", rec.Code)
 	}
 }
+
+func TestCommands_EnqueueAndPopAndDashboardAuth(t *testing.T) {
+	h, _ := newTestHandlerWithConfig(t, config.Config{
+		Auth: config.AuthConfig{
+			APIKeys:      []config.APIKey{{Name: "agent", Key: "agent-key"}},
+			DashboardKey: "dash-key",
+		},
+		Webhooks: []config.WebhookConfig{
+			{URL: "https://hooks.slack.com/services/T0/B0/SECRET", Format: "slack", Secret: "shh"},
+		},
+	})
+
+	// Missing dashboard key on POST command -> 401.
+	rec := doReq(h, "POST", "/api/v1/instances/inst-1/commands", []byte(`{"command":"pause"}`), nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without dashboard key, got %d", rec.Code)
+	}
+
+	// Valid dashboard key -> 201.
+	rec = doReq(h, "POST", "/api/v1/instances/inst-1/commands", []byte(`{"command":"steer","payload":{"note":"check tests"}}`), map[string]string{
+		"X-Dashboard-Key": "dash-key",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// GET commands requires agent API key.
+	rec = doReq(h, "GET", "/api/v1/instances/inst-1/commands", nil, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without agent key, got %d", rec.Code)
+	}
+	rec = doReq(h, "GET", "/api/v1/instances/inst-1/commands", nil, map[string]string{
+		"Authorization": "Bearer agent-key",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var cmds []store.Command
+	json.NewDecoder(rec.Body).Decode(&cmds)
+	if len(cmds) != 1 || cmds[0].Command != "steer" {
+		t.Fatalf("unexpected commands: %+v", cmds)
+	}
+
+	// GET /api/v1/settings redacts webhook secret and reports auth flags.
+	rec = doReq(h, "GET", "/api/v1/settings", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("settings status = %d", rec.Code)
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte("shh")) {
+		t.Error("settings endpoint must not expose webhook secret")
+	}
+}
