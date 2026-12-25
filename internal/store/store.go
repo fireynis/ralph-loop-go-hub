@@ -18,6 +18,8 @@ type InstanceState struct {
 	InstanceID string          `json:"instance_id"`
 	Repo       string          `json:"repo"`
 	Epic       string          `json:"epic,omitempty"`
+	Tracker    string          `json:"tracker,omitempty"`
+	Scope      string          `json:"scope,omitempty"`
 	Status     string          `json:"status"`
 	LastEvent  time.Time       `json:"last_event"`
 	Context    *events.Context `json:"context"`
@@ -28,6 +30,10 @@ type IterationRecord struct {
 	Iteration    int       `json:"iteration"`
 	DurationMs   int64     `json:"duration_ms"`
 	TaskID       string    `json:"task_id"`
+	TaskTitle    string    `json:"task_title,omitempty"`
+	TaskURL      string    `json:"task_url,omitempty"`
+	BranchName   string    `json:"branch_name,omitempty"`
+	CostUSD      float64   `json:"cost_usd,omitempty"`
 	Passed       bool      `json:"passed"`
 	Notes        string    `json:"notes"`
 	ReviewCycles int       `json:"review_cycles"`
@@ -41,6 +47,8 @@ type Session struct {
 	InstanceID  string     `json:"instance_id"`
 	Repo        string     `json:"repo"`
 	Epic        string     `json:"epic,omitempty"`
+	Tracker     string     `json:"tracker,omitempty"`
+	Scope       string     `json:"scope,omitempty"`
 	StartedAt   time.Time  `json:"started_at"`
 	EndedAt     *time.Time `json:"ended_at,omitempty"`
 	Iterations  int        `json:"iterations"`

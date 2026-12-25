@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import type { InstanceState } from '@/lib/types';
 import { useState, useEffect } from 'react';
 
@@ -31,13 +32,11 @@ function useRelativeTime(timestamp: string): string {
   const [text, setText] = useState(() => formatRelativeTime(timestamp));
 
   useEffect(() => {
-    setText(formatRelativeTime(timestamp));
-
+    const update = () => setText(formatRelativeTime(timestamp));
+    update();
     const age = Date.now() - new Date(timestamp).getTime();
-    // Tick every second for <60s, every 30s for <1h, every 60s otherwise
     const interval = age < 60_000 ? 1_000 : age < 3_600_000 ? 30_000 : 60_000;
-
-    const id = setInterval(() => setText(formatRelativeTime(timestamp)), interval);
+    const id = setInterval(update, interval);
     return () => clearInterval(id);
   }, [timestamp]);
 
@@ -54,14 +53,27 @@ function getPassRate(instance: InstanceState): number | null {
 
 function getBorderColor(instance: InstanceState): string {
   if (instance.status === 'ended') return 'border-l-gray-500';
-
+  if (instance.status === 'stale') return 'border-l-amber-500';
   if (instance.status === 'running') {
     const passRate = getPassRate(instance);
     if (passRate !== null && passRate < 0.7) return 'border-l-amber-500';
     return 'border-l-emerald-500';
   }
-
   return 'border-l-gray-500';
+}
+
+function trackerBadgeClass(tracker: string): string {
+  switch (tracker) {
+    case 'linear':
+      return 'bg-indigo-500/20 text-indigo-300';
+    case 'beads':
+    case 'beads-legacy':
+      return 'bg-emerald-500/20 text-emerald-300';
+    case 'local':
+      return 'bg-sky-500/20 text-sky-300';
+    default:
+      return 'bg-gray-700 text-gray-300';
+  }
 }
 
 export function InstanceCard({ instance }: InstanceCardProps) {
@@ -69,24 +81,37 @@ export function InstanceCard({ instance }: InstanceCardProps) {
   const borderColor = getBorderColor(instance);
   const context = instance.context;
   const lastEventAgo = useRelativeTime(instance.last_event);
+  const scopeLabel = instance.scope || instance.epic;
 
   return (
-    <a href={`/instances/${encodeURIComponent(instance.instance_id)}`}>
+    <Link href={`/instances/${encodeURIComponent(instance.instance_id)}`}>
       <div
-        className={`rounded-lg bg-gray-800 border-l-4 ${borderColor} p-4 hover:bg-gray-750 transition-colors cursor-pointer`}
+        className={`rounded-lg bg-gray-800 border-l-4 ${borderColor} p-4 hover:bg-gray-700/70 transition-colors cursor-pointer`}
       >
-        <div className="flex items-start justify-between mb-2">
+        <div className="flex items-start justify-between gap-2 mb-2">
           <h3 className="text-lg font-bold text-gray-100 truncate">
             {instance.repo}
           </h3>
-          <span className="text-xs text-gray-500 whitespace-nowrap ml-2">
+          <span className="text-xs text-gray-500 whitespace-nowrap">
             {lastEventAgo}
           </span>
         </div>
 
-        {instance.epic && (
-          <p className="text-sm text-gray-400 mb-3 truncate">{instance.epic}</p>
-        )}
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          {scopeLabel && (
+            <p className="text-sm text-gray-400 truncate">{scopeLabel}</p>
+          )}
+          {instance.tracker && (
+            <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium uppercase ${trackerBadgeClass(instance.tracker)}`}>
+              {instance.tracker}
+            </span>
+          )}
+          {instance.status === 'stale' && (
+            <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
+              stale
+            </span>
+          )}
+        </div>
 
         <div className="grid grid-cols-2 gap-2 text-sm">
           {context?.current_phase && (
@@ -124,6 +149,6 @@ export function InstanceCard({ instance }: InstanceCardProps) {
           )}
         </div>
       </div>
-    </a>
+    </Link>
   );
 }

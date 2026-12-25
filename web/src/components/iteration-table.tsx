@@ -4,6 +4,10 @@ interface IterationRecord {
   iteration: number;
   duration_ms: number;
   task_id: string;
+  task_title?: string;
+  task_url?: string;
+  branch_name?: string;
+  cost_usd?: number;
   passed: boolean;
   notes: string;
   review_cycles: number;
@@ -39,7 +43,7 @@ export function IterationTable({ records }: IterationTableProps) {
         <thead className="border-b border-gray-700 bg-gray-800/80 text-xs uppercase tracking-wide text-gray-400">
           <tr>
             <th className="px-4 py-3">#</th>
-            <th className="px-4 py-3">Task ID</th>
+            <th className="px-4 py-3">Task</th>
             <th className="px-4 py-3">Result</th>
             <th className="px-4 py-3">Duration</th>
             <th className="px-4 py-3">Reviews</th>
@@ -49,12 +53,33 @@ export function IterationTable({ records }: IterationTableProps) {
         </thead>
         <tbody className="divide-y divide-gray-700">
           {records.map((record) => (
-            <tr key={record.iteration} className="bg-gray-800 hover:bg-gray-750">
+            <tr
+              key={`${record.timestamp}-${record.iteration}-${record.task_id}`}
+              className="bg-gray-800 hover:bg-gray-700/70"
+            >
               <td className="px-4 py-3 font-medium text-gray-200">
                 {record.iteration}
               </td>
-              <td className="px-4 py-3 font-mono text-gray-300">
-                {record.task_id}
+              <td className="px-4 py-3">
+                <div className="flex flex-col">
+                  {record.task_url ? (
+                    <a
+                      href={record.task_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-mono text-indigo-400 hover:underline"
+                    >
+                      {record.task_id}
+                    </a>
+                  ) : (
+                    <span className="font-mono text-gray-300">{record.task_id || '—'}</span>
+                  )}
+                  {record.task_title && (
+                    <span className="max-w-xs truncate text-xs text-gray-400" title={record.task_title}>
+                      {record.task_title}
+                    </span>
+                  )}
+                </div>
               </td>
               <td className="px-4 py-3">
                 {record.passed ? (

@@ -56,6 +56,8 @@ func (s *PostgresStore) migrate() error {
 		);
 
 		ALTER TABLE events ADD COLUMN IF NOT EXISTS session_id TEXT DEFAULT '';
+		ALTER TABLE events ADD COLUMN IF NOT EXISTS tracker TEXT DEFAULT '';
+		ALTER TABLE events ADD COLUMN IF NOT EXISTS scope TEXT DEFAULT '';
 		UPDATE events SET session_id = COALESCE(context_json->>'session_id', '') WHERE session_id = '';
 
 		CREATE INDEX IF NOT EXISTS idx_events_instance ON events(instance_id);
@@ -67,10 +69,14 @@ func (s *PostgresStore) migrate() error {
 			instance_id TEXT PRIMARY KEY,
 			repo TEXT NOT NULL,
 			epic TEXT DEFAULT '',
+			tracker TEXT DEFAULT '',
+			scope TEXT DEFAULT '',
 			status TEXT NOT NULL DEFAULT 'running',
 			last_event TIMESTAMPTZ NOT NULL,
 			context_json JSONB NOT NULL
 		);
+		ALTER TABLE instance_state ADD COLUMN IF NOT EXISTS tracker TEXT DEFAULT '';
+		ALTER TABLE instance_state ADD COLUMN IF NOT EXISTS scope TEXT DEFAULT '';
 	`)
 	return err
 }
@@ -115,12 +121,17 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, evt events.Event) error {
 		sessionID = evt.Context.SessionID
 	}
 
+	scopeVal := evt.Scope
+	if scopeVal == "" {
+		scopeVal = evt.Epic
+	}
+
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO events (id, type, timestamp, instance_id, repo, epic, session_id, data_json, context_json)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		`INSERT INTO events (id, type, timestamp, instance_id, repo, epic, tracker, scope, session_id, data_json, context_json)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		 ON CONFLICT (id) DO NOTHING`,
 		evt.EventID, string(evt.Type), evt.Timestamp.UTC(),
-		evt.InstanceID, evt.Repo, evt.Epic, sessionID, string(dataJSON), string(ctxJSON))
+		evt.InstanceID, evt.Repo, evt.Epic, evt.Tracker, scopeVal, sessionID, string(dataJSON), string(ctxJSON))
 	if err != nil {
 		return fmt.Errorf("insert event: %w", err)
 	}
@@ -137,16 +148,18 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, evt events.Event) error {
 	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO instance_state (instance_id, repo, epic, status, last_event, context_json)
-		 VALUES ($1, $2, $3, $4, $5, $6)
+		`INSERT INTO instance_state (instance_id, repo, epic, tracker, scope, status, last_event, context_json)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		 ON CONFLICT(instance_id) DO UPDATE SET
 		   repo = EXCLUDED.repo,
 		   epic = EXCLUDED.epic,
+		   tracker = COALESCE(NULLIF(EXCLUDED.tracker, ''), instance_state.tracker),
+		   scope = COALESCE(NULLIF(EXCLUDED.scope, ''), instance_state.scope),
 		   status = EXCLUDED.status,
 		   last_event = EXCLUDED.last_event,
 		   context_json = EXCLUDED.context_json
 		 WHERE EXCLUDED.last_event >= instance_state.last_event`,
-		evt.InstanceID, evt.Repo, evt.Epic, status,
+		evt.InstanceID, evt.Repo, evt.Epic, evt.Tracker, scopeVal, status,
 		evt.Timestamp.UTC(), string(ctxJSON))
 	if err != nil {
 		return fmt.Errorf("upsert instance: %w", err)
@@ -157,7 +170,7 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, evt events.Event) error {
 
 func (s *PostgresStore) GetActiveInstances(ctx context.Context) ([]InstanceState, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT instance_id, repo, epic, status, last_event, context_json
+		`SELECT instance_id, repo, epic, tracker, scope, status, last_event, context_json
 		 FROM instance_state WHERE status = 'running' ORDER BY last_event DESC`)
 	if err != nil {
 		return nil, err
@@ -168,8 +181,11 @@ func (s *PostgresStore) GetActiveInstances(ctx context.Context) ([]InstanceState
 	for rows.Next() {
 		var inst InstanceState
 		var ctxJSON string
-		if err := rows.Scan(&inst.InstanceID, &inst.Repo, &inst.Epic, &inst.Status, &inst.LastEvent, &ctxJSON); err != nil {
+		if err := rows.Scan(&inst.InstanceID, &inst.Repo, &inst.Epic, &inst.Tracker, &inst.Scope, &inst.Status, &inst.LastEvent, &ctxJSON); err != nil {
 			return nil, err
+		}
+		if inst.Scope == "" {
+			inst.Scope = inst.Epic
 		}
 		var evtCtx events.Context
 		if err := json.Unmarshal([]byte(ctxJSON), &evtCtx); err != nil {
@@ -210,6 +226,10 @@ func (s *PostgresStore) GetInstanceHistory(ctx context.Context, instanceID strin
 			Iteration:    data.Iteration,
 			DurationMs:   data.DurationMs,
 			TaskID:       data.TaskID,
+			TaskTitle:    data.TaskTitle,
+			TaskURL:      data.TaskURL,
+			BranchName:   data.BranchName,
+			CostUSD:      data.CostUSD,
 			Notes:        data.Notes,
 			ReviewCycles: data.ReviewCycles,
 			FinalVerdict: data.FinalVerdict,
@@ -230,6 +250,8 @@ func (s *PostgresStore) GetSessions(ctx context.Context, filter SessionFilter) (
 				instance_id,
 				repo,
 				epic,
+				tracker,
+				scope,
 				timestamp,
 				type,
 				data_json,
@@ -265,6 +287,8 @@ func (s *PostgresStore) GetSessions(ctx context.Context, filter SessionFilter) (
 			r.instance_id,
 			r.repo,
 			r.epic,
+			r.tracker,
+			r.scope,
 			r.started_at,
 			e.ended_at,
 			e.end_data
@@ -296,8 +320,11 @@ func (s *PostgresStore) GetSessions(ctx context.Context, filter SessionFilter) (
 		var endedAt *time.Time
 		var endDataJSON sql.NullString
 
-		if err := rows.Scan(&ctxJSON, &sess.InstanceID, &sess.Repo, &sess.Epic, &sess.StartedAt, &endedAt, &endDataJSON); err != nil {
+		if err := rows.Scan(&ctxJSON, &sess.InstanceID, &sess.Repo, &sess.Epic, &sess.Tracker, &sess.Scope, &sess.StartedAt, &endedAt, &endDataJSON); err != nil {
 			return nil, err
+		}
+		if sess.Scope == "" {
+			sess.Scope = sess.Epic
 		}
 
 		var evtCtx events.Context

@@ -77,6 +77,18 @@ func (s *SQLiteStore) migrate() error {
 	if err := s.ensureColumn("events", "session_id", "TEXT DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn("events", "tracker", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("events", "scope", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("instance_state", "tracker", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("instance_state", "scope", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(`UPDATE events SET session_id = COALESCE(json_extract(context_json, '$.session_id'), '') WHERE session_id = ''`); err != nil {
 		return err
 	}
@@ -155,11 +167,16 @@ func (s *SQLiteStore) SaveEvent(ctx context.Context, evt events.Event) error {
 	}
 	tsStr := evt.Timestamp.UTC().Format(time.RFC3339Nano)
 
+	scopeVal := evt.Scope
+	if scopeVal == "" {
+		scopeVal = evt.Epic
+	}
+
 	res, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO events (id, type, timestamp, instance_id, repo, epic, session_id, data_json, context_json)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT OR IGNORE INTO events (id, type, timestamp, instance_id, repo, epic, tracker, scope, session_id, data_json, context_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		evt.EventID, string(evt.Type), tsStr,
-		evt.InstanceID, evt.Repo, evt.Epic, sessionID, string(dataJSON), string(ctxJSON))
+		evt.InstanceID, evt.Repo, evt.Epic, evt.Tracker, scopeVal, sessionID, string(dataJSON), string(ctxJSON))
 	if err != nil {
 		return fmt.Errorf("insert event: %w", err)
 	}
@@ -177,16 +194,18 @@ func (s *SQLiteStore) SaveEvent(ctx context.Context, evt events.Event) error {
 	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO instance_state (instance_id, repo, epic, status, last_event, context_json)
-		 VALUES (?, ?, ?, ?, ?, ?)
+		`INSERT INTO instance_state (instance_id, repo, epic, tracker, scope, status, last_event, context_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(instance_id) DO UPDATE SET
 		   repo = excluded.repo,
 		   epic = excluded.epic,
+		   tracker = COALESCE(NULLIF(excluded.tracker, ''), instance_state.tracker),
+		   scope = COALESCE(NULLIF(excluded.scope, ''), instance_state.scope),
 		   status = excluded.status,
 		   last_event = excluded.last_event,
 		   context_json = excluded.context_json
 		 WHERE excluded.last_event >= instance_state.last_event`,
-		evt.InstanceID, evt.Repo, evt.Epic, status,
+		evt.InstanceID, evt.Repo, evt.Epic, evt.Tracker, scopeVal, status,
 		tsStr, string(ctxJSON))
 	if err != nil {
 		return fmt.Errorf("upsert instance: %w", err)
@@ -197,7 +216,7 @@ func (s *SQLiteStore) SaveEvent(ctx context.Context, evt events.Event) error {
 
 func (s *SQLiteStore) GetActiveInstances(ctx context.Context) ([]InstanceState, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT instance_id, repo, epic, status, last_event, context_json
+		`SELECT instance_id, repo, epic, tracker, scope, status, last_event, context_json
 		 FROM instance_state WHERE status = 'running' ORDER BY last_event DESC`)
 	if err != nil {
 		return nil, err
@@ -209,8 +228,11 @@ func (s *SQLiteStore) GetActiveInstances(ctx context.Context) ([]InstanceState, 
 		var inst InstanceState
 		var ctxJSON string
 		var lastEvent string
-		if err := rows.Scan(&inst.InstanceID, &inst.Repo, &inst.Epic, &inst.Status, &lastEvent, &ctxJSON); err != nil {
+		if err := rows.Scan(&inst.InstanceID, &inst.Repo, &inst.Epic, &inst.Tracker, &inst.Scope, &inst.Status, &lastEvent, &ctxJSON); err != nil {
 			return nil, err
+		}
+		if inst.Scope == "" {
+			inst.Scope = inst.Epic
 		}
 		inst.LastEvent, err = time.Parse(time.RFC3339Nano, lastEvent)
 		if err != nil {
@@ -259,6 +281,10 @@ func (s *SQLiteStore) GetInstanceHistory(ctx context.Context, instanceID string,
 			Iteration:    data.Iteration,
 			DurationMs:   data.DurationMs,
 			TaskID:       data.TaskID,
+			TaskTitle:    data.TaskTitle,
+			TaskURL:      data.TaskURL,
+			BranchName:   data.BranchName,
+			CostUSD:      data.CostUSD,
 			Notes:        data.Notes,
 			ReviewCycles: data.ReviewCycles,
 			FinalVerdict: data.FinalVerdict,
@@ -279,6 +305,8 @@ func (s *SQLiteStore) GetSessions(ctx context.Context, filter SessionFilter) ([]
 				instance_id,
 				repo,
 				epic,
+				tracker,
+				scope,
 				timestamp,
 				type,
 				data_json,
@@ -312,6 +340,8 @@ func (s *SQLiteStore) GetSessions(ctx context.Context, filter SessionFilter) ([]
 			r.instance_id,
 			r.repo,
 			r.epic,
+			r.tracker,
+			r.scope,
 			r.started_at,
 			e.ended_at,
 			e.end_data
@@ -344,8 +374,11 @@ func (s *SQLiteStore) GetSessions(ctx context.Context, filter SessionFilter) ([]
 		var endedAt sql.NullString
 		var endDataJSON sql.NullString
 
-		if err := rows.Scan(&ctxJSON, &sess.InstanceID, &sess.Repo, &sess.Epic, &startedAtStr, &endedAt, &endDataJSON); err != nil {
+		if err := rows.Scan(&ctxJSON, &sess.InstanceID, &sess.Repo, &sess.Epic, &sess.Tracker, &sess.Scope, &startedAtStr, &endedAt, &endDataJSON); err != nil {
 			return nil, err
+		}
+		if sess.Scope == "" {
+			sess.Scope = sess.Epic
 		}
 		if t, err := time.Parse(time.RFC3339Nano, startedAtStr); err == nil {
 			sess.StartedAt = t

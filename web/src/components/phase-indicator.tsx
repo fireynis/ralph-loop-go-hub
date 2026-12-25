@@ -1,6 +1,6 @@
 'use client';
 
-const PHASES = ['planner', 'dev', 'reviewer', 'fixer'];
+const PHASES = ['context-gatherer', 'dev', 'verifying', 'reviewer', 'fixer'];
 
 interface PhaseIndicatorProps {
   currentPhase: string;
@@ -17,10 +17,11 @@ function getPhaseStatus(
 }
 
 export function PhaseIndicator({ currentPhase }: PhaseIndicatorProps) {
-  const currentIndex = PHASES.indexOf(currentPhase);
+  const normalized = currentPhase === 'planner' ? 'context-gatherer' : currentPhase;
+  const currentIndex = PHASES.indexOf(normalized);
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       {PHASES.map((phase, index) => {
         const status = getPhaseStatus(index, currentIndex);
 
@@ -58,11 +59,16 @@ export function PhaseIndicator({ currentPhase }: PhaseIndicatorProps) {
             )}
             <div className="flex items-center gap-1.5">
               <span className={`inline-block h-2.5 w-2.5 rounded-full ${dotColor}`} />
-              <span className={`text-sm capitalize ${textColor}`}>{phase}</span>
+              <span className={`text-sm capitalize ${textColor}`}>{phase.replace('-', ' ')}</span>
             </div>
           </div>
         );
       })}
+      {currentIndex < 0 && currentPhase && (
+        <span className="ml-2 rounded bg-gray-700 px-2 py-0.5 text-xs font-medium capitalize text-gray-200">
+          {currentPhase}
+        </span>
+      )}
     </div>
   );
 }

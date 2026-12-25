@@ -47,6 +47,8 @@ export const useInstanceStore = create<InstanceStore>((set) => ({
         instance_id: event.instance_id,
         repo: event.repo,
         epic: event.epic || existing?.epic,
+        tracker: event.tracker || existing?.tracker,
+        scope: event.scope || event.epic || existing?.scope || existing?.epic,
         status,
         last_event: event.timestamp,
         context: event.context ?? existing?.context,
