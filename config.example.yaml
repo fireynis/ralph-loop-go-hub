@@ -7,7 +7,7 @@ server:
 storage:
   driver: sqlite  # "sqlite" or "postgres"
   sqlite:
-    path: ./ralph-hub.db
+    path: ./ralph-hub.db # In Docker, use /data/ralph-hub.db with the hub-data volume
   postgres:
     dsn: postgres://user:pass@localhost:5432/ralph_hub?sslmode=disable
 
@@ -19,7 +19,9 @@ auth:
 webhooks:
   - url: http://example.com/webhook
     events:
-      - heartbeat
-      - session.end
+      - session.started
+      - session.ended
+      - iteration.completed
+      - task.closed
     filter:
       passed_only: false

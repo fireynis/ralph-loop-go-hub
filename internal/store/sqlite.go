@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -23,6 +24,9 @@ func NewSQLiteStore(path string) (*SQLiteStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
+	// Single open connection ensures session-level pragmas (busy_timeout, WAL)
+	// apply to every query and prevents concurrent writer SQLITE_BUSY errors.
+	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("set pragmas: %w", err)
@@ -48,6 +52,7 @@ func (s *SQLiteStore) migrate() error {
 			instance_id TEXT NOT NULL,
 			repo TEXT NOT NULL,
 			epic TEXT DEFAULT '',
+			session_id TEXT DEFAULT '',
 			data_json TEXT NOT NULL,
 			context_json TEXT NOT NULL
 		);
@@ -65,6 +70,46 @@ func (s *SQLiteStore) migrate() error {
 			context_json TEXT NOT NULL
 		);
 	`)
+	if err != nil {
+		return err
+	}
+
+	if err := s.ensureColumn("events", "session_id", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE events SET session_id = COALESCE(json_extract(context_json, '$.session_id'), '') WHERE session_id = ''`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, timestamp)`); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *SQLiteStore) ensureColumn(table, column, definition string) error {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition))
 	return err
 }
 
@@ -104,17 +149,27 @@ func (s *SQLiteStore) SaveEvent(ctx context.Context, evt events.Event) error {
 	}
 	defer tx.Rollback()
 
-	_, err = tx.ExecContext(ctx,
-		`INSERT INTO events (id, type, timestamp, instance_id, repo, epic, data_json, context_json)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		evt.EventID, string(evt.Type), evt.Timestamp.UTC().Format(time.RFC3339Nano),
-		evt.InstanceID, evt.Repo, evt.Epic, string(dataJSON), string(ctxJSON))
+	sessionID := ""
+	if evt.Context != nil {
+		sessionID = evt.Context.SessionID
+	}
+	tsStr := evt.Timestamp.UTC().Format(time.RFC3339Nano)
+
+	res, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO events (id, type, timestamp, instance_id, repo, epic, session_id, data_json, context_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		evt.EventID, string(evt.Type), tsStr,
+		evt.InstanceID, evt.Repo, evt.Epic, sessionID, string(dataJSON), string(ctxJSON))
 	if err != nil {
 		return fmt.Errorf("insert event: %w", err)
 	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		// Duplicate event_id: treat as idempotent no-op.
+		return tx.Commit()
+	}
 
 	status := "running"
-	if evt.Context != nil {
+	if evt.Context != nil && evt.Context.Status != "" {
 		status = evt.Context.Status
 	}
 	if evt.Type == events.TypeSessionEnded {
@@ -125,11 +180,14 @@ func (s *SQLiteStore) SaveEvent(ctx context.Context, evt events.Event) error {
 		`INSERT INTO instance_state (instance_id, repo, epic, status, last_event, context_json)
 		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(instance_id) DO UPDATE SET
+		   repo = excluded.repo,
+		   epic = excluded.epic,
 		   status = excluded.status,
 		   last_event = excluded.last_event,
-		   context_json = excluded.context_json`,
+		   context_json = excluded.context_json
+		 WHERE excluded.last_event >= instance_state.last_event`,
 		evt.InstanceID, evt.Repo, evt.Epic, status,
-		evt.Timestamp.UTC().Format(time.RFC3339Nano), string(ctxJSON))
+		tsStr, string(ctxJSON))
 	if err != nil {
 		return fmt.Errorf("upsert instance: %w", err)
 	}
@@ -215,33 +273,62 @@ func (s *SQLiteStore) GetInstanceHistory(ctx context.Context, instanceID string,
 
 func (s *SQLiteStore) GetSessions(ctx context.Context, filter SessionFilter) ([]Session, error) {
 	query := `
-		SELECT
-			e_start.context_json,
-			e_start.instance_id,
-			e_start.repo,
-			e_start.epic,
-			e_start.timestamp as started_at,
-			e_end.timestamp as ended_at,
-			e_end.data_json as end_data
-		FROM events e_start
-		LEFT JOIN events e_end ON
-			json_extract(e_start.context_json, '$.session_id') = json_extract(e_end.context_json, '$.session_id')
-			AND e_end.type = 'session.ended'
-		WHERE e_start.type = 'session.started'`
+		WITH ranked AS (
+			SELECT
+				session_id,
+				instance_id,
+				repo,
+				epic,
+				timestamp,
+				type,
+				data_json,
+				context_json,
+				ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY timestamp DESC, rowid DESC) AS rn_desc,
+				MIN(timestamp) OVER (PARTITION BY session_id) AS started_at
+			FROM events
+			WHERE session_id != ''`
 
 	args := []any{}
 	if filter.InstanceID != "" {
-		query += ` AND e_start.instance_id = ?`
+		query += ` AND instance_id = ?`
 		args = append(args, filter.InstanceID)
 	}
 
-	query += ` ORDER BY e_start.timestamp DESC LIMIT ? OFFSET ?`
+	query += `
+		),
+		ended AS (
+			SELECT
+				session_id,
+				MAX(timestamp) AS ended_at,
+				(SELECT d.data_json FROM ranked d
+				 WHERE d.session_id = r.session_id AND d.type = 'session.ended'
+				 ORDER BY d.timestamp DESC LIMIT 1) AS end_data
+			FROM ranked r
+			WHERE type = 'session.ended'
+			GROUP BY session_id
+		)
+		SELECT
+			r.context_json,
+			r.instance_id,
+			r.repo,
+			r.epic,
+			r.started_at,
+			e.ended_at,
+			e.end_data
+		FROM ranked r
+		LEFT JOIN ended e ON e.session_id = r.session_id
+		WHERE r.rn_desc = 1
+		ORDER BY r.started_at DESC LIMIT ? OFFSET ?`
 
 	limit := filter.Limit
-	if limit == 0 {
+	if limit <= 0 {
 		limit = 50
 	}
-	args = append(args, limit, filter.Offset)
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -253,11 +340,15 @@ func (s *SQLiteStore) GetSessions(ctx context.Context, filter SessionFilter) ([]
 	for rows.Next() {
 		var sess Session
 		var ctxJSON string
+		var startedAtStr string
 		var endedAt sql.NullString
 		var endDataJSON sql.NullString
 
-		if err := rows.Scan(&ctxJSON, &sess.InstanceID, &sess.Repo, &sess.Epic, &sess.StartedAt, &endedAt, &endDataJSON); err != nil {
+		if err := rows.Scan(&ctxJSON, &sess.InstanceID, &sess.Repo, &sess.Epic, &startedAtStr, &endedAt, &endDataJSON); err != nil {
 			return nil, err
+		}
+		if t, err := time.Parse(time.RFC3339Nano, startedAtStr); err == nil {
+			sess.StartedAt = t
 		}
 
 		var evtCtx events.Context
@@ -275,12 +366,11 @@ func (s *SQLiteStore) GetSessions(ctx context.Context, filter SessionFilter) ([]
 		}
 
 		if endedAt.Valid && endedAt.String != "" {
-			t, err := time.Parse(time.RFC3339Nano, endedAt.String)
-			if err == nil {
+			if t, err := time.Parse(time.RFC3339Nano, endedAt.String); err == nil {
 				sess.EndedAt = &t
 			}
 		}
-		if endDataJSON.Valid {
+		if endDataJSON.Valid && endDataJSON.String != "" {
 			var endData events.Data
 			if err := json.Unmarshal([]byte(endDataJSON.String), &endData); err != nil {
 				return nil, fmt.Errorf("unmarshal end data: %w", err)
@@ -297,8 +387,8 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, type, timestamp, instance_id, repo, epic, data_json, context_json
 		 FROM events
-		 WHERE json_extract(context_json, '$.session_id') = ?
-		 ORDER BY timestamp ASC`, sessionID)
+		 WHERE session_id = ?
+		 ORDER BY timestamp ASC, rowid ASC`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -328,9 +418,12 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 		evt.Context = &evtCtx
 		detail.Events = append(detail.Events, evt)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	if len(detail.Events) == 0 {
-		return nil, fmt.Errorf("session %s not found", sessionID)
+		return nil, ErrSessionNotFound
 	}
 
 	first := detail.Events[0]
@@ -352,14 +445,18 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 			}
 		}
 	}
-	if last.Type == events.TypeSessionEnded {
-		detail.Session.EndedAt = &last.Timestamp
-		if last.Data != nil {
-			detail.Session.EndReason = last.Data.Reason
+	for i := len(detail.Events) - 1; i >= 0; i-- {
+		if detail.Events[i].Type == events.TypeSessionEnded {
+			ts := detail.Events[i].Timestamp
+			detail.Session.EndedAt = &ts
+			if detail.Events[i].Data != nil {
+				detail.Session.EndReason = detail.Events[i].Data.Reason
+			}
+			break
 		}
 	}
 
-	return detail, rows.Err()
+	return detail, nil
 }
 
 func (s *SQLiteStore) GetAggregateStats(ctx context.Context) (*AggregateStats, error) {
@@ -404,28 +501,39 @@ func (s *SQLiteStore) GetAggregateStats(ctx context.Context) (*AggregateStats, e
 	return stats, nil
 }
 
-func (s *SQLiteStore) EndSession(ctx context.Context, sessionID string, reason string) error {
-	var instanceID, repo, epic, ctxJSON, lastTS string
-	err := s.db.QueryRowContext(ctx,
-		`SELECT instance_id, repo, epic, context_json, timestamp FROM events
-		 WHERE json_extract(context_json, '$.session_id') = ?
-		 ORDER BY timestamp DESC LIMIT 1`, sessionID).Scan(&instanceID, &repo, &epic, &ctxJSON, &lastTS)
+func (s *SQLiteStore) EndSession(ctx context.Context, sessionID string, reason string) (*events.Event, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return ErrSessionNotFound
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var instanceID, repo, epic, ctxJSON, lastTS string
+	err = tx.QueryRowContext(ctx,
+		`SELECT instance_id, repo, epic, context_json, timestamp FROM events
+		 WHERE session_id = ?
+		 ORDER BY timestamp DESC, rowid DESC LIMIT 1`, sessionID).Scan(&instanceID, &repo, &epic, &ctxJSON, &lastTS)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrSessionNotFound
+		}
+		return nil, fmt.Errorf("query session: %w", err)
 	}
 
 	var endCount int
-	s.db.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM events
-		 WHERE json_extract(context_json, '$.session_id') = ? AND type = ?`,
-		sessionID, string(events.TypeSessionEnded)).Scan(&endCount)
+		 WHERE session_id = ? AND type = ?`,
+		sessionID, string(events.TypeSessionEnded)).Scan(&endCount); err != nil {
+		return nil, fmt.Errorf("check ended: %w", err)
+	}
 	if endCount > 0 {
-		return ErrSessionAlreadyEnded
+		return nil, ErrSessionAlreadyEnded
 	}
 
 	var evtCtx events.Context
 	if err := json.Unmarshal([]byte(ctxJSON), &evtCtx); err != nil {
-		return fmt.Errorf("unmarshal context: %w", err)
+		return nil, fmt.Errorf("unmarshal context: %w", err)
 	}
 	evtCtx.Status = "ended"
 
@@ -452,7 +560,45 @@ func (s *SQLiteStore) EndSession(ctx context.Context, sessionID string, reason s
 		Context:    &evtCtx,
 	}
 
-	return s.SaveEvent(ctx, evt)
+	dataJSON, err := json.Marshal(evt.Data)
+	if err != nil {
+		return nil, fmt.Errorf("marshal data: %w", err)
+	}
+	newCtxJSON, err := json.Marshal(evt.Context)
+	if err != nil {
+		return nil, fmt.Errorf("marshal context: %w", err)
+	}
+	tsStr := evt.Timestamp.UTC().Format(time.RFC3339Nano)
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO events (id, type, timestamp, instance_id, repo, epic, session_id, data_json, context_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		evt.EventID, string(evt.Type), tsStr,
+		evt.InstanceID, evt.Repo, evt.Epic, sessionID, string(dataJSON), string(newCtxJSON)); err != nil {
+		return nil, fmt.Errorf("insert session.ended event: %w", err)
+	}
+
+	// Only mark instance_state as ended if this session is still the instance's active session.
+	var currentCtxJSON string
+	err = tx.QueryRowContext(ctx,
+		`SELECT context_json FROM instance_state WHERE instance_id = ?`, instanceID).Scan(&currentCtxJSON)
+	if err == nil {
+		var currentCtx events.Context
+		if json.Unmarshal([]byte(currentCtxJSON), &currentCtx) == nil && currentCtx.SessionID == sessionID {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE instance_state SET status = 'ended', last_event = ?, context_json = ? WHERE instance_id = ?`,
+				tsStr, string(newCtxJSON), instanceID); err != nil {
+				return nil, fmt.Errorf("update instance state: %w", err)
+			}
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("query instance state: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &evt, nil
 }
 
 func (s *SQLiteStore) Close() error {

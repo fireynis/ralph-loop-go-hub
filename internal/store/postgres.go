@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -49,13 +50,18 @@ func (s *PostgresStore) migrate() error {
 			instance_id TEXT NOT NULL,
 			repo TEXT NOT NULL,
 			epic TEXT DEFAULT '',
+			session_id TEXT DEFAULT '',
 			data_json JSONB NOT NULL,
 			context_json JSONB NOT NULL
 		);
 
+		ALTER TABLE events ADD COLUMN IF NOT EXISTS session_id TEXT DEFAULT '';
+		UPDATE events SET session_id = COALESCE(context_json->>'session_id', '') WHERE session_id = '';
+
 		CREATE INDEX IF NOT EXISTS idx_events_instance ON events(instance_id);
 		CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 		CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
+		CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, timestamp);
 
 		CREATE TABLE IF NOT EXISTS instance_state (
 			instance_id TEXT PRIMARY KEY,
@@ -104,17 +110,26 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, evt events.Event) error {
 	}
 	defer tx.Rollback()
 
-	_, err = tx.ExecContext(ctx,
-		`INSERT INTO events (id, type, timestamp, instance_id, repo, epic, data_json, context_json)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+	sessionID := ""
+	if evt.Context != nil {
+		sessionID = evt.Context.SessionID
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO events (id, type, timestamp, instance_id, repo, epic, session_id, data_json, context_json)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		 ON CONFLICT (id) DO NOTHING`,
 		evt.EventID, string(evt.Type), evt.Timestamp.UTC(),
-		evt.InstanceID, evt.Repo, evt.Epic, string(dataJSON), string(ctxJSON))
+		evt.InstanceID, evt.Repo, evt.Epic, sessionID, string(dataJSON), string(ctxJSON))
 	if err != nil {
 		return fmt.Errorf("insert event: %w", err)
 	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return tx.Commit()
+	}
 
 	status := "running"
-	if evt.Context != nil {
+	if evt.Context != nil && evt.Context.Status != "" {
 		status = evt.Context.Status
 	}
 	if evt.Type == events.TypeSessionEnded {
@@ -125,9 +140,12 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, evt events.Event) error {
 		`INSERT INTO instance_state (instance_id, repo, epic, status, last_event, context_json)
 		 VALUES ($1, $2, $3, $4, $5, $6)
 		 ON CONFLICT(instance_id) DO UPDATE SET
+		   repo = EXCLUDED.repo,
+		   epic = EXCLUDED.epic,
 		   status = EXCLUDED.status,
 		   last_event = EXCLUDED.last_event,
-		   context_json = EXCLUDED.context_json`,
+		   context_json = EXCLUDED.context_json
+		 WHERE EXCLUDED.last_event >= instance_state.last_event`,
 		evt.InstanceID, evt.Repo, evt.Epic, status,
 		evt.Timestamp.UTC(), string(ctxJSON))
 	if err != nil {
@@ -206,35 +224,64 @@ func (s *PostgresStore) GetInstanceHistory(ctx context.Context, instanceID strin
 
 func (s *PostgresStore) GetSessions(ctx context.Context, filter SessionFilter) ([]Session, error) {
 	query := `
-		SELECT
-			e_start.context_json,
-			e_start.instance_id,
-			e_start.repo,
-			e_start.epic,
-			e_start.timestamp as started_at,
-			e_end.timestamp as ended_at,
-			e_end.data_json as end_data
-		FROM events e_start
-		LEFT JOIN events e_end ON
-			e_start.context_json->>'session_id' = e_end.context_json->>'session_id'
-			AND e_end.type = 'session.ended'
-		WHERE e_start.type = 'session.started'`
+		WITH ranked AS (
+			SELECT
+				session_id,
+				instance_id,
+				repo,
+				epic,
+				timestamp,
+				type,
+				data_json,
+				context_json,
+				ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY timestamp DESC, id DESC) AS rn_desc,
+				MIN(timestamp) OVER (PARTITION BY session_id) AS started_at
+			FROM events
+			WHERE session_id != ''`
 
 	args := []any{}
 	paramIdx := 1
 	if filter.InstanceID != "" {
-		query += fmt.Sprintf(` AND e_start.instance_id = $%d`, paramIdx)
+		query += fmt.Sprintf(` AND instance_id = $%d`, paramIdx)
 		args = append(args, filter.InstanceID)
 		paramIdx++
 	}
 
-	query += fmt.Sprintf(` ORDER BY e_start.timestamp DESC LIMIT $%d OFFSET $%d`, paramIdx, paramIdx+1)
+	query += fmt.Sprintf(`
+		),
+		ended AS (
+			SELECT
+				session_id,
+				MAX(timestamp) AS ended_at,
+				(SELECT d.data_json FROM ranked d
+				 WHERE d.session_id = r.session_id AND d.type = 'session.ended'
+				 ORDER BY d.timestamp DESC LIMIT 1) AS end_data
+			FROM ranked r
+			WHERE type = 'session.ended'
+			GROUP BY session_id
+		)
+		SELECT
+			r.context_json,
+			r.instance_id,
+			r.repo,
+			r.epic,
+			r.started_at,
+			e.ended_at,
+			e.end_data
+		FROM ranked r
+		LEFT JOIN ended e ON e.session_id = r.session_id
+		WHERE r.rn_desc = 1
+		ORDER BY r.started_at DESC LIMIT $%d OFFSET $%d`, paramIdx, paramIdx+1)
 
 	limit := filter.Limit
-	if limit == 0 {
+	if limit <= 0 {
 		limit = 50
 	}
-	args = append(args, limit, filter.Offset)
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -270,7 +317,7 @@ func (s *PostgresStore) GetSessions(ctx context.Context, filter SessionFilter) (
 		if endedAt != nil {
 			sess.EndedAt = endedAt
 		}
-		if endDataJSON.Valid {
+		if endDataJSON.Valid && endDataJSON.String != "" {
 			var endData events.Data
 			if err := json.Unmarshal([]byte(endDataJSON.String), &endData); err != nil {
 				return nil, fmt.Errorf("unmarshal end data: %w", err)
@@ -287,8 +334,8 @@ func (s *PostgresStore) GetSessionDetail(ctx context.Context, sessionID string) 
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, type, timestamp, instance_id, repo, epic, data_json, context_json
 		 FROM events
-		 WHERE context_json->>'session_id' = $1
-		 ORDER BY timestamp ASC`, sessionID)
+		 WHERE session_id = $1
+		 ORDER BY timestamp ASC, id ASC`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -313,9 +360,12 @@ func (s *PostgresStore) GetSessionDetail(ctx context.Context, sessionID string) 
 		evt.Context = &evtCtx
 		detail.Events = append(detail.Events, evt)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	if len(detail.Events) == 0 {
-		return nil, fmt.Errorf("session %s not found", sessionID)
+		return nil, ErrSessionNotFound
 	}
 
 	first := detail.Events[0]
@@ -337,14 +387,18 @@ func (s *PostgresStore) GetSessionDetail(ctx context.Context, sessionID string) 
 			}
 		}
 	}
-	if last.Type == events.TypeSessionEnded {
-		detail.Session.EndedAt = &last.Timestamp
-		if last.Data != nil {
-			detail.Session.EndReason = last.Data.Reason
+	for i := len(detail.Events) - 1; i >= 0; i-- {
+		if detail.Events[i].Type == events.TypeSessionEnded {
+			ts := detail.Events[i].Timestamp
+			detail.Session.EndedAt = &ts
+			if detail.Events[i].Data != nil {
+				detail.Session.EndReason = detail.Events[i].Data.Reason
+			}
+			break
 		}
 	}
 
-	return detail, rows.Err()
+	return detail, nil
 }
 
 func (s *PostgresStore) GetAggregateStats(ctx context.Context) (*AggregateStats, error) {
@@ -389,29 +443,40 @@ func (s *PostgresStore) GetAggregateStats(ctx context.Context) (*AggregateStats,
 	return stats, nil
 }
 
-func (s *PostgresStore) EndSession(ctx context.Context, sessionID string, reason string) error {
+func (s *PostgresStore) EndSession(ctx context.Context, sessionID string, reason string) (*events.Event, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
 	var instanceID, repo, epic, ctxJSON string
 	var lastTS time.Time
-	err := s.db.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		`SELECT instance_id, repo, epic, context_json, timestamp FROM events
-		 WHERE context_json->>'session_id' = $1
-		 ORDER BY timestamp DESC LIMIT 1`, sessionID).Scan(&instanceID, &repo, &epic, &ctxJSON, &lastTS)
+		 WHERE session_id = $1
+		 ORDER BY timestamp DESC, id DESC LIMIT 1`, sessionID).Scan(&instanceID, &repo, &epic, &ctxJSON, &lastTS)
 	if err != nil {
-		return ErrSessionNotFound
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrSessionNotFound
+		}
+		return nil, fmt.Errorf("query session: %w", err)
 	}
 
 	var endCount int
-	s.db.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM events
-		 WHERE context_json->>'session_id' = $1 AND type = $2`,
-		sessionID, string(events.TypeSessionEnded)).Scan(&endCount)
+		 WHERE session_id = $1 AND type = $2`,
+		sessionID, string(events.TypeSessionEnded)).Scan(&endCount); err != nil {
+		return nil, fmt.Errorf("check ended: %w", err)
+	}
 	if endCount > 0 {
-		return ErrSessionAlreadyEnded
+		return nil, ErrSessionAlreadyEnded
 	}
 
 	var evtCtx events.Context
 	if err := json.Unmarshal([]byte(ctxJSON), &evtCtx); err != nil {
-		return fmt.Errorf("unmarshal context: %w", err)
+		return nil, fmt.Errorf("unmarshal context: %w", err)
 	}
 	evtCtx.Status = "ended"
 
@@ -437,7 +502,43 @@ func (s *PostgresStore) EndSession(ctx context.Context, sessionID string, reason
 		Context:    &evtCtx,
 	}
 
-	return s.SaveEvent(ctx, evt)
+	dataJSON, err := json.Marshal(evt.Data)
+	if err != nil {
+		return nil, fmt.Errorf("marshal data: %w", err)
+	}
+	newCtxJSON, err := json.Marshal(evt.Context)
+	if err != nil {
+		return nil, fmt.Errorf("marshal context: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO events (id, type, timestamp, instance_id, repo, epic, session_id, data_json, context_json)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		evt.EventID, string(evt.Type), evt.Timestamp.UTC(),
+		evt.InstanceID, evt.Repo, evt.Epic, sessionID, string(dataJSON), string(newCtxJSON)); err != nil {
+		return nil, fmt.Errorf("insert session.ended event: %w", err)
+	}
+
+	var currentCtxJSON string
+	err = tx.QueryRowContext(ctx,
+		`SELECT context_json FROM instance_state WHERE instance_id = $1`, instanceID).Scan(&currentCtxJSON)
+	if err == nil {
+		var currentCtx events.Context
+		if json.Unmarshal([]byte(currentCtxJSON), &currentCtx) == nil && currentCtx.SessionID == sessionID {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE instance_state SET status = 'ended', last_event = $1, context_json = $2 WHERE instance_id = $3`,
+				evt.Timestamp.UTC(), string(newCtxJSON), instanceID); err != nil {
+				return nil, fmt.Errorf("update instance state: %w", err)
+			}
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("query instance state: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &evt, nil
 }
 
 func (s *PostgresStore) Close() error {

@@ -138,3 +138,24 @@ func TestHub_BroadcastNoClients(t *testing.T) {
 	// Broadcasting with no clients should not panic.
 	h.Broadcast([]byte(`{"type":"test"}`))
 }
+
+func TestHub_CloseAll(t *testing.T) {
+	h := NewHub()
+	ch1 := make(chan []byte, 1)
+	ch2 := make(chan []byte, 1)
+	h.Register(ch1)
+	h.Register(ch2)
+
+	h.CloseAll()
+	if h.ClientCount() != 0 {
+		t.Fatalf("client count = %d, want 0", h.ClientCount())
+	}
+	if _, ok := <-ch1; ok {
+		t.Error("ch1 should be closed")
+	}
+	if _, ok := <-ch2; ok {
+		t.Error("ch2 should be closed")
+	}
+	// Unregister after CloseAll must not panic.
+	h.Unregister(ch1)
+}

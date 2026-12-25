@@ -55,8 +55,10 @@ func main() {
 
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)
 	httpServer := &http.Server{
-		Addr:    addr,
-		Handler: srv.Handler(),
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// Graceful shutdown: listen for SIGINT / SIGTERM.
@@ -77,8 +79,12 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	hub.CloseAll()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		log.Fatalf("forced shutdown: %v", err)
+		log.Printf("forced HTTP shutdown: %v", err)
+	}
+	if err := dispatcher.Close(shutdownCtx); err != nil {
+		log.Printf("webhook dispatcher drain timed out: %v", err)
 	}
 
 	log.Println("ralph-hub stopped")

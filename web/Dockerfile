@@ -6,13 +6,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM node:22-alpine
-WORKDIR /app
-COPY --from=builder /app/.next/standalone ./
-COPY --from=builder /app/.next/static ./.next/static
-COPY --from=builder /app/public ./public
-
-ENV PORT=3000
-ENV HOSTNAME=0.0.0.0
-EXPOSE 3000
-CMD ["node", "server.js"]
+FROM nginx:1.27-alpine
+COPY --from=builder /app/out /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]

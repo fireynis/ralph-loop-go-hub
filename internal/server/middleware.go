@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 
@@ -57,7 +58,7 @@ func authMiddleware(keys []config.APIKey, next http.Handler) http.Handler {
 
 		token := strings.TrimPrefix(auth, "Bearer ")
 		for _, k := range keys {
-			if k.Key == token {
+			if subtle.ConstantTimeCompare([]byte(k.Key), []byte(token)) == 1 {
 				next.ServeHTTP(w, r)
 				return
 			}

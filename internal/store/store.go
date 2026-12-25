@@ -79,6 +79,6 @@ type Store interface {
 	GetSessions(ctx context.Context, filter SessionFilter) ([]Session, error)
 	GetSessionDetail(ctx context.Context, sessionID string) (*SessionDetail, error)
 	GetAggregateStats(ctx context.Context) (*AggregateStats, error)
-	EndSession(ctx context.Context, sessionID string, reason string) error
+	EndSession(ctx context.Context, sessionID string, reason string) (*events.Event, error)
 	Close() error
 }

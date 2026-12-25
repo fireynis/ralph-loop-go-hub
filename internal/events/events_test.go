@@ -203,6 +203,14 @@ func TestValidate_MissingContext(t *testing.T) {
 	}
 }
 
+func TestValidate_MissingSessionID(t *testing.T) {
+	evt := validEvent()
+	evt.Context.SessionID = ""
+	if err := evt.Validate(); err == nil {
+		t.Error("expected error for empty Context.SessionID")
+	}
+}
+
 func TestValidate_AllKnownTypes(t *testing.T) {
 	types := []Type{
 		TypeSessionStarted,

@@ -13,6 +13,9 @@ import (
 
 func skipUnlessPostgres(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping postgres integration tests in short mode")
+	}
 	dsn := os.Getenv("RALPH_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("RALPH_TEST_POSTGRES_DSN not set, skipping postgres tests")
@@ -346,7 +349,7 @@ func TestPostgres_EndSession(t *testing.T) {
 		},
 	})
 
-	if err := s.EndSession(ctx, "sess_end_test", "stale"); err != nil {
+	if _, err := s.EndSession(ctx, "sess_end_test", "stale"); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
 
@@ -379,7 +382,7 @@ func TestPostgres_EndSession_NotFound(t *testing.T) {
 	s := newTestPostgres(t)
 	ctx := context.Background()
 
-	err := s.EndSession(ctx, "nonexistent", "stale")
+	_, err := s.EndSession(ctx, "nonexistent", "stale")
 	if !errors.Is(err, ErrSessionNotFound) {
 		t.Errorf("expected ErrSessionNotFound, got %v", err)
 	}
@@ -401,7 +404,7 @@ func TestPostgres_EndSession_AlreadyEnded(t *testing.T) {
 		Context: &events.Context{SessionID: "sess_already", Status: "running"},
 	})
 
-	err := s.EndSession(ctx, "sess_already", "stale")
+	_, err := s.EndSession(ctx, "sess_already", "stale")
 	if !errors.Is(err, ErrSessionAlreadyEnded) {
 		t.Errorf("expected ErrSessionAlreadyEnded, got %v", err)
 	}

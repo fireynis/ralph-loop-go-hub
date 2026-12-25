@@ -47,6 +47,17 @@ func (h *Hub) Broadcast(data []byte) {
 	}
 }
 
+// CloseAll closes all registered client channels and clears the client set.
+// Safe to call concurrently with Unregister and Broadcast.
+func (h *Hub) CloseAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.clients {
+		delete(h.clients, ch)
+		close(ch)
+	}
+}
+
 // ClientCount returns the number of currently registered clients.
 func (h *Hub) ClientCount() int {
 	h.mu.RLock()

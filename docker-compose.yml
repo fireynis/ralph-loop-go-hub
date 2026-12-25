@@ -9,3 +9,7 @@ services:
       TZ: America/Toronto
     volumes:
       - ./config.yaml:/etc/ralph-hub/config.yaml:ro
+      - hub-data:/data
+
+volumes:
+  hub-data:

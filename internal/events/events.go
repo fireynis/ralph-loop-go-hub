@@ -110,5 +110,8 @@ func (e *Event) Validate() error {
 	if e.Context == nil {
 		return errors.New("context is required")
 	}
+	if e.Context.SessionID == "" {
+		return errors.New("context.session_id is required")
+	}
 	return nil
 }

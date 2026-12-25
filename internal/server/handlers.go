@@ -25,6 +25,7 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // handlePostEvent receives a new event, validates it, persists it,
 // broadcasts it via WebSocket, and dispatches webhooks.
 func (s *Server) handlePostEvent(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var evt events.Event
 	if err := json.NewDecoder(r.Body).Decode(&evt); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -84,6 +85,9 @@ func (s *Server) handleGetInstanceHistory(w http.ResponseWriter, r *http.Request
 			limit = parsed
 		}
 	}
+	if limit > 500 {
+		limit = 500
+	}
 
 	records, err := s.store.GetInstanceHistory(r.Context(), id, limit)
 	if err != nil {
@@ -106,11 +110,15 @@ func (s *Server) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 		filter.InstanceID = id
 	}
 
+	filter.Limit = 50
 	if l := r.URL.Query().Get("limit"); l != "" {
 		parsed, err := strconv.Atoi(l)
 		if err == nil && parsed > 0 {
 			filter.Limit = parsed
 		}
+	}
+	if filter.Limit > 500 {
+		filter.Limit = 500
 	}
 
 	if o := r.URL.Query().Get("offset"); o != "" {
@@ -143,8 +151,11 @@ func (s *Server) handleGetSessionDetail(w http.ResponseWriter, r *http.Request) 
 
 	detail, err := s.store.GetSessionDetail(r.Context(), id)
 	if err != nil {
-		// The store returns an error containing "not found" when the session doesn't exist.
-		writeError(w, http.StatusNotFound, "session not found")
+		if errors.Is(err, store.ErrSessionNotFound) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to get session detail")
 		return
 	}
 
@@ -177,7 +188,8 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 	// Body is optional; ignore decode errors for empty body.
 	json.NewDecoder(r.Body).Decode(&body)
 
-	if err := s.store.EndSession(r.Context(), id, body.Reason); err != nil {
+	ev, err := s.store.EndSession(r.Context(), id, body.Reason)
+	if err != nil {
 		if errors.Is(err, store.ErrSessionNotFound) {
 			writeError(w, http.StatusNotFound, "session not found")
 			return
@@ -188,6 +200,13 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "failed to end session")
 		return
+	}
+
+	if ev != nil {
+		if data, err := json.Marshal(ev); err == nil {
+			s.hub.Broadcast(data)
+		}
+		s.dispatcher.Dispatch(*ev)
 	}
 
 	// Return the updated session detail.

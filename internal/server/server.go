@@ -4,7 +4,9 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -12,6 +14,12 @@ import (
 	"github.com/fireynis/ralph-hub/internal/store"
 	"github.com/fireynis/ralph-hub/internal/webhook"
 	"github.com/fireynis/ralph-hub/internal/ws"
+)
+
+const (
+	wsWriteWait  = 10 * time.Second
+	wsPongWait   = 60 * time.Second
+	wsPingPeriod = 30 * time.Second
 )
 
 // Server ties together the store, WebSocket hub, and webhook dispatcher
@@ -27,13 +35,29 @@ type Server struct {
 
 // New creates a Server with all dependencies wired in.
 func New(cfg config.Config, st store.Store, h *ws.Hub, d *webhook.Dispatcher) *Server {
+	if len(cfg.Auth.APIKeys) == 0 {
+		log.Println("WARNING: no auth.api_keys configured; POST /api/v1/events is running in open mode")
+	}
+	allowed := make(map[string]bool, len(cfg.CORS.AllowedOrigins))
+	for _, o := range cfg.CORS.AllowedOrigins {
+		allowed[o] = true
+	}
 	return &Server{
 		store:      st,
 		hub:        h,
 		dispatcher: d,
 		config:     cfg,
 		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
+			CheckOrigin: func(r *http.Request) bool {
+				origin := r.Header.Get("Origin")
+				if origin == "" {
+					return true
+				}
+				if u, err := url.Parse(origin); err == nil && strings.EqualFold(u.Host, r.Host) {
+					return true
+				}
+				return allowed[origin]
+			},
 		},
 	}
 }
@@ -146,17 +170,36 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	ch := make(chan []byte, 256)
 	s.hub.Register(ch)
 
-	// Write loop: send hub broadcasts to the WebSocket client.
+	// Write loop: send hub broadcasts and periodic pings to the WebSocket client.
 	go func() {
+		ticker := time.NewTicker(wsPingPeriod)
+		defer ticker.Stop()
 		defer conn.Close()
-		for msg := range ch {
-			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-				break
+		for {
+			select {
+			case msg, ok := <-ch:
+				_ = conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				if !ok {
+					_ = conn.WriteMessage(websocket.CloseMessage, []byte{})
+					return
+				}
+				if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+					return
+				}
+			case <-ticker.C:
+				_ = conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+					return
+				}
 			}
 		}
 	}()
 
-	// Read loop: discard incoming messages, detect close.
+	// Read loop: discard incoming messages, extend deadline on pong, detect close.
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
 	for {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			break

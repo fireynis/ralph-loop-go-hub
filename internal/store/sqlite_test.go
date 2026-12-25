@@ -328,8 +328,12 @@ func TestSQLite_EndSession(t *testing.T) {
 		},
 	})
 
-	if err := s.EndSession(ctx, "sess_end_test", "stale"); err != nil {
+	ev, err := s.EndSession(ctx, "sess_end_test", "stale")
+	if err != nil {
 		t.Fatalf("EndSession: %v", err)
+	}
+	if ev == nil || ev.Type != events.TypeSessionEnded {
+		t.Fatalf("expected synthesized session.ended event, got %+v", ev)
 	}
 
 	detail, err := s.GetSessionDetail(ctx, "sess_end_test")
@@ -364,7 +368,7 @@ func TestSQLite_EndSession_NotFound(t *testing.T) {
 	s := newTestSQLite(t)
 	ctx := context.Background()
 
-	err := s.EndSession(ctx, "nonexistent", "stale")
+	_, err := s.EndSession(ctx, "nonexistent", "stale")
 	if !errors.Is(err, ErrSessionNotFound) {
 		t.Errorf("expected ErrSessionNotFound, got %v", err)
 	}
@@ -386,8 +390,134 @@ func TestSQLite_EndSession_AlreadyEnded(t *testing.T) {
 		Context: &events.Context{SessionID: "sess_already", Status: "running"},
 	})
 
-	err := s.EndSession(ctx, "sess_already", "stale")
+	_, err := s.EndSession(ctx, "sess_already", "stale")
 	if !errors.Is(err, ErrSessionAlreadyEnded) {
 		t.Errorf("expected ErrSessionAlreadyEnded, got %v", err)
+	}
+}
+
+func TestSQLite_GetSessions_UsesLatestMetrics(t *testing.T) {
+	s := newTestSQLite(t)
+	ctx := context.Background()
+	base := time.Now().UTC().Add(-time.Minute)
+
+	s.SaveEvent(ctx, events.Event{
+		EventID: "evt_s1", Type: events.TypeSessionStarted,
+		Timestamp: base, InstanceID: "app/BD-1", Repo: "app", Epic: "BD-1",
+		Context: &events.Context{
+			SessionID: "sess_metrics", Status: "running", CurrentIteration: 0,
+			Analytics: &events.Analytics{PassedCount: 0, FailedCount: 0, TasksClosed: 0},
+		},
+	})
+	passed := true
+	s.SaveEvent(ctx, events.Event{
+		EventID: "evt_s2", Type: events.TypeIterationCompleted,
+		Timestamp: base.Add(10 * time.Second), InstanceID: "app/BD-1", Repo: "app", Epic: "BD-1",
+		Data: &events.Data{Iteration: 3, Passed: &passed},
+		Context: &events.Context{
+			SessionID: "sess_metrics", Status: "running", CurrentIteration: 3,
+			Analytics: &events.Analytics{PassedCount: 2, FailedCount: 1, TasksClosed: 2},
+		},
+	})
+	s.SaveEvent(ctx, events.Event{
+		EventID: "evt_s3", Type: events.TypeSessionEnded,
+		Timestamp: base.Add(20 * time.Second), InstanceID: "app/BD-1", Repo: "app", Epic: "BD-1",
+		Data: &events.Data{Reason: "complete"},
+		Context: &events.Context{
+			SessionID: "sess_metrics", Status: "ended", CurrentIteration: 3,
+			Analytics: &events.Analytics{PassedCount: 2, FailedCount: 1, TasksClosed: 2},
+		},
+	})
+
+	sessions, err := s.GetSessions(ctx, SessionFilter{})
+	if err != nil {
+		t.Fatalf("GetSessions: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("count = %d, want 1", len(sessions))
+	}
+	sess := sessions[0]
+	if sess.Iterations != 3 {
+		t.Errorf("iterations = %d, want 3", sess.Iterations)
+	}
+	if sess.TasksClosed != 2 {
+		t.Errorf("tasks_closed = %d, want 2", sess.TasksClosed)
+	}
+	if sess.PassRate < 0.66 || sess.PassRate > 0.67 {
+		t.Errorf("pass_rate = %f, want ~0.6667", sess.PassRate)
+	}
+	if sess.EndReason != "complete" {
+		t.Errorf("end_reason = %q, want complete", sess.EndReason)
+	}
+}
+
+func TestSQLite_SaveEvent_IdempotentAndOutOfOrderGuard(t *testing.T) {
+	s := newTestSQLite(t)
+	ctx := context.Background()
+	t1 := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Minute)
+
+	// Insert ended event at t2.
+	endEvt := events.Event{
+		EventID: "evt_end", Type: events.TypeSessionEnded,
+		Timestamp: t2, InstanceID: "app", Repo: "app",
+		Data:    &events.Data{Reason: "complete"},
+		Context: &events.Context{SessionID: "sess_1", Status: "ended"},
+	}
+	if err := s.SaveEvent(ctx, endEvt); err != nil {
+		t.Fatalf("save end: %v", err)
+	}
+	// Duplicate insert must be idempotent.
+	if err := s.SaveEvent(ctx, endEvt); err != nil {
+		t.Fatalf("duplicate save should not error: %v", err)
+	}
+	// Late-arriving older event at t1 must NOT resurrect the ended instance.
+	oldEvt := events.Event{
+		EventID: "evt_old", Type: events.TypeIterationStarted,
+		Timestamp: t1, InstanceID: "app", Repo: "app",
+		Context: &events.Context{SessionID: "sess_1", Status: "running"},
+	}
+	if err := s.SaveEvent(ctx, oldEvt); err != nil {
+		t.Fatalf("save old: %v", err)
+	}
+
+	active, err := s.GetActiveInstances(ctx)
+	if err != nil {
+		t.Fatalf("GetActiveInstances: %v", err)
+	}
+	if len(active) != 0 {
+		t.Errorf("expected 0 active instances (ended must not be resurrected), got %d", len(active))
+	}
+}
+
+func TestSQLite_EndSession_DoesNotClobberNewerSession(t *testing.T) {
+	s := newTestSQLite(t)
+	ctx := context.Background()
+	t1 := time.Now().UTC().Add(-time.Minute)
+	t2 := time.Now().UTC()
+
+	// Old orphaned session on instance "app".
+	s.SaveEvent(ctx, events.Event{
+		EventID: "evt_old", Type: events.TypeSessionStarted,
+		Timestamp: t1, InstanceID: "app", Repo: "app",
+		Context: &events.Context{SessionID: "sess_old", Status: "running"},
+	})
+	// Newer active session on the same instance "app".
+	s.SaveEvent(ctx, events.Event{
+		EventID: "evt_new", Type: events.TypeSessionStarted,
+		Timestamp: t2, InstanceID: "app", Repo: "app",
+		Context: &events.Context{SessionID: "sess_new", Status: "running"},
+	})
+
+	if _, err := s.EndSession(ctx, "sess_old", "cleanup"); err != nil {
+		t.Fatalf("EndSession(sess_old): %v", err)
+	}
+
+	active, err := s.GetActiveInstances(ctx)
+	if err != nil {
+		t.Fatalf("GetActiveInstances: %v", err)
+	}
+	if len(active) != 1 || active[0].Context.SessionID != "sess_new" {
+		t.Fatalf("expected sess_new to remain active, got %+v", active)
 	}
 }
